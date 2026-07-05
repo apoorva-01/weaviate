@@ -15,14 +15,30 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-openapi/strfmt"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/weaviate/weaviate/adapters/repos/db/helpers"
 	"github.com/weaviate/weaviate/entities/models"
+	"github.com/weaviate/weaviate/entities/storobj"
 	enthnsw "github.com/weaviate/weaviate/entities/vectorindex/hnsw"
 )
+
+// objWithIDText builds a test object with a caller-controlled UUID so a later
+// PutObject with the same ID is an update (delete-old + add-new), not a fresh
+// insert.
+func objWithIDText(className, id, text string) *storobj.Object {
+	return &storobj.Object{
+		MarshallerVersion: 1,
+		Object: models.Object{
+			ID:         strfmt.UUID(id),
+			Class:      className,
+			Properties: map[string]interface{}{"title": text},
+		},
+	}
+}
 
 // TestReindex_ConcurrentWriteDuringRetokenize_IsTargetTokenized answers the
 // concurrent-write convergence question from
@@ -186,4 +202,130 @@ func TestReindex_ConcurrentWriteDuringRetokenize_ReverseFieldToWord(t *testing.T
 	assert.Falsef(t, fieldTerm && len(fieldIDs) > 0,
 		"#298 wrong-tokenization (FIELD→WORD): concurrent write kept its SOURCE(FIELD) whole-value term %q "+
 			"in a WORD-target bucket", midText)
+}
+
+// TestReindex_ConcurrentWriteDuringRetokenize_Filterable proves the defect is
+// not searchable-specific: FilterableRetokenizeStrategy carries the identical
+// `RawValues > 0` guard in its own Add callback, so a concurrent write during
+// a WORD→FIELD filterable retokenize lands SOURCE(WORD)-tokenized in the
+// TARGET (RoaringSet) filterable bucket — a `where` filter on the field value
+// then misses it after the flip.
+func TestReindex_ConcurrentWriteDuringRetokenize_Filterable(t *testing.T) {
+	ctx := testCtx()
+	const propName = "title"
+	const numObjects = 25
+
+	className := "ConcurrentRetokFilt_" + uuid.NewString()[:8]
+	class := newTestClassWithProps(className, []string{propName})
+
+	shd, idx := testShardWithSettings(t, ctx, class, enthnsw.UserConfig{Skip: true},
+		false, false, false)
+	shard := shd.(*Shard)
+	defer shard.Shutdown(ctx)
+
+	for _, obj := range makeConvergenceTestObjects(t, numObjects, className) {
+		require.NoError(t, shard.PutObject(ctx, obj))
+	}
+
+	filtBucketName := helpers.BucketFromPropNameLSM(propName)
+
+	task, _ := newFilterableRetokenizeTask(t, idx, className, propName,
+		models.PropertyTokenizationField)
+
+	require.NoError(t, task.RunReindexOnlyOnShard(ctx, shard))
+
+	const midText = "filtalpha filtbeta"
+	require.NoError(t, shard.PutObject(ctx, createTestObjectWithText(className, midText)))
+
+	require.NoError(t, task.RunPrepareOnShard(ctx, shard))
+	require.NoError(t, task.RunSwapOnShard(ctx, shard))
+
+	fp := fingerprintRoaringSetBucket(t, shard.store.Bucket(filtBucketName))
+
+	// Positive control: iterator-reindexed corpus is FIELD-tokenized (phrase terms).
+	phraseTerms := 0
+	for term := range fp {
+		if strings.Contains(term, " ") {
+			phraseTerms++
+		}
+	}
+	require.Positivef(t, phraseTerms,
+		"positive control: iterator-reindexed filterable corpus must be FIELD-tokenized (phrase terms); got none")
+
+	fieldIDs, fieldOK := fp[midText]
+	assert.Truef(t, fieldOK && len(fieldIDs) > 0,
+		"#298 wrong-tokenization (filterable): concurrent write is NOT under the target FIELD term %q — "+
+			"a `where` filter on the field value misses it after the flip", midText)
+
+	_, wordAlpha := fp["filtalpha"]
+	_, wordBeta := fp["filtbeta"]
+	assert.Falsef(t, wordAlpha || wordBeta,
+		"#298 wrong-tokenization (filterable): concurrent write is under SOURCE(WORD) terms "+
+			"(filtalpha=%v, filtbeta=%v) in a FIELD-target filterable bucket", wordAlpha, wordBeta)
+}
+
+// TestReindex_UpdateDuringRetokenize_GhostAndLostValue pins the update variant,
+// which is strictly worse than the insert case. An object reindexed by the
+// iterator (so its OLD value is a FIELD phrase term in the ingest bucket) is
+// then UPDATED mid-window. The delete double-write callback re-tokenizes to
+// target only when RawValues is populated (it never is on the live path), so
+// it tries to delete the OLD value's SOURCE(WORD) terms — which are not in the
+// target bucket — leaving the iterator's FIELD phrase term for the OLD value
+// behind. The add callback writes the NEW value SOURCE(WORD)-tokenized. Net
+// post-swap state:
+//   - the object still matches its OLD (overwritten) value  → stale ghost
+//   - the object does NOT match its NEW (current) value      → current value lost
+//
+// Positive control: the iterator DID produce the OLD value's FIELD phrase term
+// (that is the ghost we observe), proving the target-tokenization path works
+// and the failure is specifically the update double-write.
+func TestReindex_UpdateDuringRetokenize_GhostAndLostValue(t *testing.T) {
+	ctx := testCtx()
+	const propName = "title"
+	const numObjects = 25
+	const oldValue = "ghostalpha ghostbeta"
+	const newValue = "ghostgamma ghostdelta"
+
+	className := "UpdateRetok_" + uuid.NewString()[:8]
+	class := newTestClassWithProps(className, []string{propName})
+
+	shd, idx := testShardWithSettings(t, ctx, class, enthnsw.UserConfig{Skip: true},
+		false, false, false)
+	shard := shd.(*Shard)
+	defer shard.Shutdown(ctx)
+
+	for _, obj := range makeConvergenceTestObjects(t, numObjects, className) {
+		require.NoError(t, shard.PutObject(ctx, obj))
+	}
+	// Tracked object X imported BEFORE the migration so the iterator reindexes
+	// its OLD value to the FIELD phrase term.
+	xID := uuid.NewString()
+	require.NoError(t, shard.PutObject(ctx, objWithIDText(className, xID, oldValue)))
+
+	searchBucketName := helpers.BucketSearchableFromPropNameLSM(propName)
+	preStrategy := shard.store.Bucket(searchBucketName).Strategy()
+	task, _ := newSearchableRetokenizeTask(t, idx, className, propName,
+		models.PropertyTokenizationField, preStrategy)
+
+	require.NoError(t, task.RunReindexOnlyOnShard(ctx, shard))
+
+	// Mid-window UPDATE of X (same ID) → delete-old + add-new double-write.
+	require.NoError(t, shard.PutObject(ctx, objWithIDText(className, xID, newValue)))
+
+	require.NoError(t, task.RunPrepareOnShard(ctx, shard))
+	require.NoError(t, task.RunSwapOnShard(ctx, shard))
+
+	fp := fingerprintInvertedBucket(t, shard.store.Bucket(searchBucketName))
+
+	// Current value must be queryable under the target FIELD phrase term.
+	newIDs, newOK := fp[newValue]
+	assert.Truef(t, newOK && len(newIDs) > 0,
+		"#298 update: object's CURRENT value %q is NOT under the target FIELD term — a search for its "+
+			"actual value misses it after the flip", newValue)
+
+	// Old value must be gone — the object was updated away from it.
+	oldIDs, oldOK := fp[oldValue]
+	assert.Falsef(t, oldOK && len(oldIDs) > 0,
+		"#298 update: object still matches its OLD (overwritten) value %q (stale ghost ids=%v) — the delete "+
+			"double-write could not remove the iterator's FIELD phrase term", oldValue, oldIDs)
 }
