@@ -123,6 +123,16 @@ func QualifyUserIDForLookup(principal *models.Principal, namespacesEnabled bool,
 	return QualifiedName(principal.Namespace, raw)
 }
 
+// GlobalSubjectTarget reports whether a resolved (already-qualified) user id
+// denotes a global, namespace-less subject — the condition under which a global
+// OIDC subject carries the empty-namespace slot. It is a property of the target
+// id, not of the calling principal: a global operator routinely addresses a
+// namespaced target (e.g. "customer1:carol") by its qualified id, which must
+// resolve to the namespaced (unslotted) subject, not a global one.
+func GlobalSubjectTarget(namespacesEnabled bool, internalID string) bool {
+	return namespacesEnabled && NamespaceFromQualified(internalID) == ""
+}
+
 // Resolve is the read-side entry point used everywhere a user-supplied
 // class/alias name needs to become an internal class name:
 //

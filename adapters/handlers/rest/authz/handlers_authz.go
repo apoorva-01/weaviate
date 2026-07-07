@@ -800,7 +800,7 @@ func (h *authZHandlers) assignRoleToUser(params authz.AssignRoleToUserParams, pr
 		}
 	}
 
-	if err := h.validateUserIDForNamespaces(internalID); err != nil {
+	if err := h.validateUserIDForNamespaces(internalID, params.Body.UserType); err != nil {
 		return authz.NewAssignRoleToUserBadRequest().WithPayload(cerrors.ErrPayloadFromSingleErr(principal, err))
 	}
 
@@ -853,8 +853,9 @@ func (h *authZHandlers) assignRoleToUser(params authz.AssignRoleToUserParams, pr
 		return authz.NewAssignRoleToUserNotFound().WithPayload(cerrors.ErrPayloadFromSingleErr(principal, fmt.Errorf("username to assign role to doesn't exist")))
 	}
 
+	isGlobal := namespacing.GlobalSubjectTarget(h.namespacesEnabled, internalID)
 	for _, userType := range userTypes {
-		if err := h.controller.AddRolesForUser(conv.UserNameWithTypeFromId(internalID, userType), roleNames); err != nil {
+		if err := h.controller.AddRolesForUser(conv.UserNameWithTypeScoped(userType, internalID, isGlobal), roleNames); err != nil {
 			return authz.NewAssignRoleToUserInternalServerError().WithPayload(cerrors.ErrPayloadFromSingleErr(principal, fmt.Errorf("AddRolesForUser: %w", err)))
 		}
 	}
@@ -1065,7 +1066,7 @@ func (h *authZHandlers) getRolesForUser(params authz.GetRolesForUserParams, prin
 	ctx := params.HTTPRequest.Context()
 	internalID := namespacing.QualifyUserIDForLookup(principal, h.namespacesEnabled, params.ID)
 
-	if err := h.validateUserIDForNamespaces(internalID); err != nil {
+	if err := h.validateUserIDForNamespaces(internalID, models.UserTypeInput(params.UserType)); err != nil {
 		return authz.NewGetRolesForUserBadRequest().WithPayload(cerrors.ErrPayloadFromSingleErr(principal, err))
 	}
 
@@ -1092,7 +1093,8 @@ func (h *authZHandlers) getRolesForUser(params authz.GetRolesForUserParams, prin
 		return authz.NewGetRolesForUserNotFound()
 	}
 
-	existingRoles, err := h.controller.GetRolesForUserOrGroup(internalID, userType, false)
+	isGlobal := namespacing.GlobalSubjectTarget(h.namespacesEnabled, internalID)
+	existingRoles, err := h.controller.GetRolesForUserOrGroup(conv.ScopedSubjectUser(userType, internalID, isGlobal), userType, false)
 	if err != nil {
 		return authz.NewGetRolesForUserInternalServerError().WithPayload(cerrors.ErrPayloadFromSingleErr(principal, fmt.Errorf("GetUsersOrGroupsWithRoles: %w", err)))
 	}
@@ -1145,6 +1147,14 @@ func (h *authZHandlers) getUsersForRole(params authz.GetUsersForRoleParams, prin
 		users, err := h.controller.GetUsersOrGroupForRole(roleID, userType, false)
 		if err != nil {
 			return authz.NewGetUsersForRoleInternalServerError().WithPayload(cerrors.ErrPayloadFromSingleErr(principal, fmt.Errorf("GetUsersOrGroupForRole: %w", err)))
+		}
+
+		// Drop the global empty-namespace slot so the self-check, authz resource,
+		// and response body all see the plain OIDC id.
+		if userType == authentication.AuthTypeOIDC && h.namespacesEnabled {
+			for i := range users {
+				users[i] = conv.StripGlobalOIDCSlot(users[i])
+			}
 		}
 
 		filteredUsers := make([]string, 0, len(users))
@@ -1318,7 +1328,7 @@ func (h *authZHandlers) revokeRoleFromUser(params authz.RevokeRoleFromUserParams
 		}
 	}
 
-	if err := h.validateUserIDForNamespaces(internalID); err != nil {
+	if err := h.validateUserIDForNamespaces(internalID, params.Body.UserType); err != nil {
 		return authz.NewRevokeRoleFromUserBadRequest().WithPayload(cerrors.ErrPayloadFromSingleErr(principal, err))
 	}
 
@@ -1362,8 +1372,9 @@ func (h *authZHandlers) revokeRoleFromUser(params authz.RevokeRoleFromUserParams
 	if userTypes == nil {
 		return authz.NewRevokeRoleFromUserNotFound().WithPayload(cerrors.ErrPayloadFromSingleErr(principal, fmt.Errorf("username to revoke role from doesn't exist")))
 	}
+	isGlobal := namespacing.GlobalSubjectTarget(h.namespacesEnabled, internalID)
 	for _, userType := range userTypes {
-		if err := h.controller.RevokeRolesForUser(conv.UserNameWithTypeFromId(internalID, userType), roleNames...); err != nil {
+		if err := h.controller.RevokeRolesForUser(conv.UserNameWithTypeScoped(userType, internalID, isGlobal), roleNames...); err != nil {
 			return authz.NewRevokeRoleFromUserInternalServerError().WithPayload(cerrors.ErrPayloadFromSingleErr(principal, fmt.Errorf("RevokeRolesForUser: %w", err)))
 		}
 	}
@@ -1597,11 +1608,17 @@ func validateEnvVarRoles(name string) error {
 	return nil
 }
 
-// validateUserIDForNamespaces rejects bare-form user IDs on
-// namespace-enabled clusters. Static API-key users are intentionally bare
-// and global; they pass through unchanged.
-func (h *authZHandlers) validateUserIDForNamespaces(userID string) error {
+// validateUserIDForNamespaces rejects bare-form DB user IDs on
+// namespace-enabled clusters. Static API-key users are intentionally bare and
+// global; they pass through unchanged. A bare OIDC id names a global OIDC user
+// (subject oidc::<name>), so OIDC targets skip the prefix requirement: only a
+// global caller can produce a bare id here, a namespaced caller's input is
+// already qualified by QualifyUserIDForLookup.
+func (h *authZHandlers) validateUserIDForNamespaces(userID string, userType models.UserTypeInput) error {
 	if !h.namespacesEnabled {
+		return nil
+	}
+	if userType == models.UserTypeInputOidc {
 		return nil
 	}
 	if h.apiKeysConfigs.Enabled && slices.Contains(h.apiKeysConfigs.Users, userID) {

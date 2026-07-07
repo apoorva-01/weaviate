@@ -21,10 +21,13 @@ import (
 
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/weaviate/weaviate/adapters/handlers/rest/operations/authz"
 	"github.com/weaviate/weaviate/entities/models"
+	"github.com/weaviate/weaviate/usecases/auth/authentication/apikey"
 	"github.com/weaviate/weaviate/usecases/auth/authorization"
+	"github.com/weaviate/weaviate/usecases/auth/authorization/rbac/rbacconf"
 )
 
 func TestGetUsersForRoleSuccess(t *testing.T) {
@@ -62,6 +65,33 @@ func TestGetUsersForRoleSuccess(t *testing.T) {
 	assert.True(t, ok)
 	assert.NotNil(t, parsed)
 	assert.Equal(t, expectedResponse, parsed.Payload)
+}
+
+// TestGetUsersForRoleDeSlotsGlobalOIDC pins that a global OIDC subject stored
+// with the empty-namespace slot (":carol") is de-slotted to "carol" in the
+// response on an NS-enabled cluster.
+func TestGetUsersForRoleDeSlotsGlobalOIDC(t *testing.T) {
+	authorizer := authorization.NewMockAuthorizer(t)
+	controller := NewMockControllerAndGetUsers(t)
+	logger, _ := test.NewNullLogger()
+
+	principal := &models.Principal{Username: "op", UserType: models.UserTypeInputOidc, IsGlobalOperator: true}
+	params := authz.GetUsersForRoleParams{ID: "viewer", HTTPRequest: req}
+
+	authorizer.On("Authorize", mock.Anything, principal, authorization.VerbWithScope(authorization.READ, authorization.ROLE_SCOPE_ALL), authorization.Roles()[0]).Return(nil).Maybe()
+	authorizer.On("AuthorizeSilent", mock.Anything, principal, authorization.READ, mock.Anything).Return(nil).Maybe()
+	controller.On("GetRoles", params.ID).Return(map[string][]authorization.Policy{params.ID: {collPolicy(authorization.READ, "Movies")}}, nil).Maybe()
+	controller.On("GetUsersOrGroupForRole", params.ID, authentication.AuthTypeOIDC, false).Return([]string{":carol"}, nil)
+	controller.On("GetUsersOrGroupForRole", params.ID, authentication.AuthTypeDb, false).Return([]string{}, nil)
+	controller.On("GetUsers").Return(map[string]apikey.UserView{}, nil).Maybe()
+
+	h := &authZHandlers{authorizer: authorizer, controller: controller, logger: logger, rbacconfig: rbacconf.Config{Enabled: true}, namespacesEnabled: true}
+	res := h.getUsersForRole(params, principal)
+	parsed, ok := res.(*authz.GetUsersForRoleOK)
+	require.True(t, ok, "got %T", res)
+	require.Len(t, parsed.Payload, 1)
+	assert.Equal(t, "carol", parsed.Payload[0].UserID)
+	assert.Equal(t, models.UserTypeOutputOidc, *parsed.Payload[0].UserType)
 }
 
 func TestGetUsersForRoleForbidden(t *testing.T) {

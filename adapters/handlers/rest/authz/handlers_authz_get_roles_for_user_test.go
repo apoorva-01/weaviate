@@ -29,6 +29,7 @@ import (
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/usecases/auth/authorization"
 	"github.com/weaviate/weaviate/usecases/auth/authorization/conv"
+	"github.com/weaviate/weaviate/usecases/config"
 )
 
 func TestGetRolesForUserSuccess(t *testing.T) {
@@ -302,6 +303,86 @@ func TestSortRolesByName(t *testing.T) {
 
 // TestGetRolesForUser_Namespaces — resolved key drives validate, authz,
 // and storage; global op qualified passthrough unchanged.
+// TestGetRolesForUser_OIDCSlot pins the read-side subject encoding: a global
+// caller reading a bare OIDC id looks the slotted subject (":carol") up, while a
+// namespaced caller's bare id is qualified ("customer1:carol") — no slot.
+func TestGetRolesForUser_OIDCSlot(t *testing.T) {
+	falseP := false
+	roles := map[string][]authorization.Policy{
+		"role1": {{Resource: authorization.Collections("X")[0], Verb: authorization.READ, Domain: authorization.SchemaDomain}},
+	}
+
+	tests := []struct {
+		name             string
+		userID           string
+		principalNS      string
+		isGlobalOperator bool
+		authzKey         string // users/<id> resource (never slotted)
+		groupKey         string // GetRolesForUserOrGroup subject user-portion
+	}{
+		{
+			name:             "global operator bare oidc id → slotted subject",
+			userID:           "carol",
+			isGlobalOperator: true,
+			authzKey:         "carol",
+			groupKey:         ":carol",
+		},
+		{
+			name:        "namespaced caller bare oidc id → qualified subject",
+			userID:      "carol",
+			principalNS: "customer1",
+			authzKey:    "customer1:carol",
+			groupKey:    "customer1:carol",
+		},
+		{
+			// A global operator addressing a namespaced OIDC user by its
+			// qualified id must NOT slot: the subject is the namespaced
+			// user's (oidc:customer1:carol), not a global one — the slot is
+			// a property of the target, not the caller.
+			name:             "global operator namespaced oidc target → qualified subject, no slot",
+			userID:           "customer1:carol",
+			isGlobalOperator: true,
+			authzKey:         "customer1:carol",
+			groupKey:         "customer1:carol",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			principal := &models.Principal{
+				Username:         "op",
+				IsGlobalOperator: tt.isGlobalOperator,
+				Namespace:        tt.principalNS,
+				UserType:         models.UserTypeInputOidc,
+			}
+			authorizer := authorization.NewMockAuthorizer(t)
+			controller := NewMockControllerAndGetUsers(t)
+			logger, _ := test.NewNullLogger()
+
+			authorizer.On("Authorize", mock.Anything, principal, authorization.READ, authorization.Users(tt.authzKey)[0]).Return(nil)
+			authorizer.On("Authorize", mock.Anything, principal, authorization.VerbWithScope(authorization.READ, authorization.ROLE_SCOPE_ALL), authorization.Roles()[0]).Return(nil).Maybe()
+			authorizer.On("AuthorizeSilent", mock.Anything, principal, mock.Anything, mock.Anything).Return(nil).Maybe()
+			controller.On("GetRolesForUserOrGroup", tt.groupKey, authentication.AuthTypeOIDC, false).Return(roles, nil)
+
+			h := &authZHandlers{
+				authorizer:        authorizer,
+				controller:        controller,
+				logger:            logger,
+				namespacesEnabled: true,
+				oidcConfigs:       config.OIDC{Enabled: true},
+			}
+			res := h.getRolesForUser(authz.GetRolesForUserParams{
+				ID:               tt.userID,
+				UserType:         string(models.UserTypeInputOidc),
+				IncludeFullRoles: &falseP,
+				HTTPRequest:      req,
+			}, principal)
+			require.IsType(t, &authz.GetRolesForUserOK{}, res)
+			controller.AssertCalled(t, "GetRolesForUserOrGroup", tt.groupKey, authentication.AuthTypeOIDC, false)
+		})
+	}
+}
+
 func TestGetRolesForUser_Namespaces(t *testing.T) {
 	falseP := false
 	userType := models.UserTypeInputDb
